@@ -20,11 +20,11 @@
 import https from 'node:https';
 import { gunzipSync } from 'node:zlib';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { ehCte, envelopeDistribuicao, lerCte, lerEvento, lerRetornoDistribuicao, type CteLinha } from '../src/lib/cteSefaz';
-import { atualizacoesPendentes, calcularIntegracao } from '../src/lib/integracaoCte';
-import { formatMoney } from '../src/lib/format';
+import { ehCte, envelopeDistribuicao, lerCte, lerEvento, lerRetornoDistribuicao, type CteLinha } from '../src/lib/cteSefaz.js';
+import { atualizacoesPendentes, calcularIntegracao } from '../src/lib/integracaoCte.js';
+import { formatMoney } from '../src/lib/format.js';
 import type { Cte, Entrega } from '../src/types';
-import { enviarEmailSmtp } from './_smtp';
+import { enviarEmailSmtp } from './_smtp.js';
 
 const URL_SEFAZ = {
   '1': 'https://www1.cte.fazenda.gov.br/CTeDistribuicaoDFe/CTeDistribuicaoDFe.asmx',

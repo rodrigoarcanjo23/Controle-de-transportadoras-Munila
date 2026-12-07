@@ -4,7 +4,7 @@
  * mais a chave do próprio CT-e. Também lê a resposta da Distribuição DF-e da SEFAZ e eventos.
  * Sem dependências: só texto, para funcionar igual no navegador e no Node.
  */
-import { formatCnpj } from './format';
+import { formatCnpj } from './format.js';
 
 const PREFIXO = '(?:[\\w-]+:)?';
 

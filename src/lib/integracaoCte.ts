@@ -1,5 +1,5 @@
 import type { Cte, Entrega } from '../types';
-import { hasValue, toNumber } from './format';
+import { hasValue, toNumber } from './format.js';
 
 /**
  * Integração CTE → Painel de Entregas.

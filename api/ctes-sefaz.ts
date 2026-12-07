@@ -36,7 +36,7 @@ const UF_IBGE: Record<string, string> = {
   SE: '28', BA: '29', MG: '31', ES: '32', RJ: '33', SP: '35', PR: '41', SC: '42', RS: '43', MS: '50', MT: '51', GO: '52', DF: '53',
 };
 const USUARIO_SISTEMA = 'sistema.sefaz@munilalog';
-const LIMITE_TEMPO_MS = 45000;   // para antes do limite da função
+const LIMITE_TEMPO_MS = 25000;   // para de buscar cedo: ainda faltam o rateio do frete e o e-mail, dentro dos 60 s da função
 const MAX_CONSULTAS = 20;        // até 20 × 50 documentos por execução
 const MAX_FALHAS_GUARDADAS = 30;
 
@@ -51,7 +51,7 @@ const digitos = (s?: string | null) => (s ?? '').replace(/\D/g, '');
 function consultarSefaz(url: string, corpo: string, pfx: Buffer, senha: string, ca?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const req = https.request(url, {
-      method: 'POST', pfx, passphrase: senha, ...(ca ? { ca } : {}), timeout: 30000,
+      method: 'POST', pfx, passphrase: senha, ...(ca ? { ca } : {}), timeout: 20000,
       headers: { 'Content-Type': `application/soap+xml; charset=utf-8; action="${ACAO_SOAP}"`, 'Content-Length': Buffer.byteLength(corpo) },
     }, (res) => {
       const partes: Buffer[] = [];
@@ -62,7 +62,7 @@ function consultarSefaz(url: string, corpo: string, pfx: Buffer, senha: string, 
         else resolve(texto);
       });
     });
-    req.on('timeout', () => req.destroy(new Error('A SEFAZ não respondeu em 30 segundos.')));
+    req.on('timeout', () => req.destroy(new Error('A SEFAZ não respondeu em 20 segundos.')));
     req.on('error', (e: NodeJS.ErrnoException) => {
       if (/mac verify|bad decrypt|unsupported pkcs12|PKCS12/i.test(e.message)) reject(new Error('Não foi possível abrir o certificado: confira CTE_CERTIFICADO_SENHA e CTE_CERTIFICADO_PFX_BASE64.'));
       else if (/certificate|self.signed|issuer/i.test(e.message) && !/client/i.test(e.message)) reject(new Error(`O servidor da SEFAZ usa certificado ICP-Brasil que o Node não reconheceu (${e.message}). Cadastre a cadeia ICP-Brasil em CTE_SEFAZ_CA_PEM.`));

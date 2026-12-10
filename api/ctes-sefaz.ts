@@ -15,7 +15,8 @@
 //   SMTP_PORTA                  opcional, padrão 465
 //   SMTP_USUARIO                ex.: avisoserroscte@munila.com.br
 //   SMTP_SENHA                  senha dessa conta de e-mail
-//   CTE_AVISOS_PARA             ex.: fiscal@munila.com.br,fiscal2@munila.com.br
+//   CTE_AVISOS_PARA             ex.: fiscal@munila.com.br,fiscal2@munila.com.br (erros e cancelamentos)
+//   CTE_RESUMO_PARA             opcional: quem recebe o RESUMO DIÁRIO (todo dia, mesmo sem novidade)
 //   CRON_SECRET                 opcional, recomendado (o mesmo dos alertas)
 import https from 'node:https';
 import { gunzipSync } from 'node:zlib';
@@ -155,9 +156,11 @@ async function processarDoc(sb: SupabaseClient, base64: string, schema: string, 
   r.ignorados++; // resumos e outros tipos de documento
 }
 
-/** Mesma integração do botão "Registrar e integrar CTE": rateia o frete dos CT-e novos nas entregas. */
+/**
+ * Rateia o frete nas entregas e, em seguida, faz o mesmo que o botão "Sincronizar histórico":
+ * confere TODAS as entregas ligadas a CT-e (inclusive NFs lançadas no Painel depois do CT-e) e corrige as pendentes.
+ */
 async function integrarFretes(sb: SupabaseClient, r: Resumo) {
-  if (!r.novos.length) return;
   const todas = async <T,>(tabela: string, select: string) => {
     const out: T[] = [];
     for (let de = 0; ; de += 1000) {
@@ -172,22 +175,26 @@ async function integrarFretes(sb: SupabaseClient, r: Resumo) {
     todas<Entrega>('entregas', 'id, nota_fiscal, valor_frete_real, frete_confirmado, status, cliente_id'),
   ]);
   const calc = calcularIntegracao(ctes, entregas);
-  const afetadas = new Set<string>();
   for (const n of r.novos) {
     const res = calc.porCte.get(n.id);
-    res?.entregas.forEach((id) => afetadas.add(id));
     if (res?.faltando.length) r.nfsNaoEncontradas.push(`CTE ${n.linha.numero_documento}: NF ${res.faltando.join(', ')}`);
   }
-  const pend = atualizacoesPendentes(calc, entregas, afetadas);
+  // sem filtro = igual ao "Sincronizar histórico" (só grava o que está diferente)
+  const pend = atualizacoesPendentes(calc, entregas);
   const linhas: string[] = [];
-  for (const u of pend) {
-    const { error } = await sb.from('entregas').update({ valor_frete_real: u.valor, frete_confirmado: true }).eq('id', u.id);
-    if (error) r.erros.push(`Frete da NF ${u.nota_fiscal} não gravado: ${error.message}`);
-    else { r.entregasAtualizadas++; linhas.push(`NF ${u.nota_fiscal} = ${formatMoney(u.valor)}`); }
+  for (let i = 0; i < pend.length; i += 8) {
+    const lote = pend.slice(i, i + 8);
+    const res = await Promise.all(lote.map((u) => sb.from('entregas').update({ valor_frete_real: u.valor, frete_confirmado: true }).eq('id', u.id)));
+    res.forEach(({ error }, j) => {
+      const u = lote[j];
+      if (error) r.erros.push(`Frete da NF ${u.nota_fiscal} não gravado: ${error.message}`);
+      else { r.entregasAtualizadas++; linhas.push(`NF ${u.nota_fiscal} = ${formatMoney(u.valor)}`); }
+    });
   }
   for (let i = 0; i < linhas.length; i += 30) {
-    await sb.from('logs_auditoria').insert({ usuario_email: USUARIO_SISTEMA, acao: 'EDITOU', modulo: 'ENTREGAS', detalhes: `Frete real aplicado pelos CTEs da SEFAZ: ${linhas.slice(i, i + 30).join('; ')}` });
+    await sb.from('logs_auditoria').insert({ usuario_email: USUARIO_SISTEMA, acao: 'EDITOU', modulo: 'ENTREGAS', detalhes: `Frete real aplicado pela rotina SEFAZ (lançamento + sincronização): ${linhas.slice(i, i + 30).join('; ')}` });
   }
+  if (linhas.length) await log(sb, 'EDITOU', `Rotina SEFAZ executou a sincronização dos CTEs (${linhas.length} entregas atualizadas no Painel Principal)`);
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -200,6 +207,39 @@ function emailHtml(r: Resumo, app: string) {
 <p>CT-e novos lançados: <b>${r.novos.length}</b> · já existentes: ${r.jaExistiam} · entregas com frete atualizado: ${r.entregasAtualizadas}</p>
 ${lista('Erros', r.erros)}
 ${lista('CT-e cancelados na SEFAZ (o frete já aplicado nas entregas não foi desfeito — confira)', r.cancelados)}
+<p style="margin-top:18px"><a href="${app}/ctes">Abrir o Registro de CTE</a></p></div>`;
+}
+
+const dataBr = (d?: string | null) => (d ? d.split('-').reverse().join('/') : '');
+
+/** Pontos que merecem conferência num CT-e novo. */
+function alertasCte(l: CteLinha): string[] {
+  const out: string[] = [];
+  if (l.valor_total_servico < 5) out.push(`valor muito baixo (${formatMoney(l.valor_total_servico)})`);
+  if (/vinculad[oa] ao documento|substitu|complement|anula/i.test(l.observacao ?? '')) out.push('corrige/complementa outro CT-e — confira se o frete não ficou em dobro');
+  return out;
+}
+
+/** Resumo diário: tudo o que a rotina fez, mesmo quando não houve novidade. */
+function emailResumoHtml(r: Resumo, app: string) {
+  const td = 'style="padding:4px 8px;border-bottom:1px solid #e5e7eb"';
+  const total = r.novos.reduce((s, n) => s + (n.linha.valor_total_servico || 0), 0);
+  const linhas = r.novos.map(({ linha: l }) => {
+    const a = alertasCte(l);
+    return `<tr${a.length ? ' style="background:#fef3c7"' : ''}><td ${td}>${esc(l.numero_documento)}</td><td ${td}>${esc(l.razao_social_emitente)}</td><td ${td}>${dataBr(l.data_emissao)}</td><td ${td} align="right">${formatMoney(l.valor_total_servico)}</td><td ${td}>${esc(a.join('; '))}</td></tr>`;
+  }).join('');
+  const tabela = r.novos.length
+    ? `<table style="border-collapse:collapse;font-size:13px;margin-top:6px"><tr style="background:#f3f4f6"><th ${td} align="left">CT-e</th><th ${td} align="left">Transportadora</th><th ${td} align="left">Emissão</th><th ${td} align="right">Valor</th><th ${td} align="left">Conferir</th></tr>${linhas}<tr><td ${td} colspan="3"><b>Total</b></td><td ${td} align="right"><b>${formatMoney(total)}</b></td><td ${td}></td></tr></table>`
+    : '<p>Nenhum CT-e novo hoje.</p>';
+  const situacao = r.erros.length ? `<p style="color:#b91c1c"><b>⚠ A rotina rodou com ${r.erros.length} erro(s).</b></p>` : '<p style="color:#15803d"><b>✔ A rotina rodou sem erros.</b></p>';
+  return `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1f2937">
+<h2 style="margin:0 0 8px">MunilaLog · resumo diário dos CT-e</h2>
+${situacao}
+<p>CT-e novos: <b>${r.novos.length}</b> (${formatMoney(total)}) · ligados a lançamentos manuais: ${r.vinculadosManuais.length} · cancelados: ${r.cancelados.length} · entregas com frete atualizado: ${r.entregasAtualizadas}</p>
+${tabela}
+${lista('Erros', r.erros)}
+${lista('CT-e cancelados na SEFAZ (o frete já aplicado nas entregas não foi desfeito — confira)', r.cancelados)}
+${lista('NF dos CT-e novos que não estão no Painel de Entregas', r.nfsNaoEncontradas)}
 <p style="margin-top:18px"><a href="${app}/ctes">Abrir o Registro de CTE</a></p></div>`;
 }
 
@@ -296,9 +336,29 @@ export async function GET(request: Request): Promise<Response> {
     } else r.erros.push('E-mail de aviso não enviado: configure CTE_AVISOS_PARA, SMTP_USUARIO e SMTP_SENHA na Vercel.');
   }
 
+  // --- resumo diário: na execução do cron (ou pedindo ?resumo=1), para CTE_RESUMO_PARA ---
+  let resumoEnviado = false;
+  const paraResumo = (process.env.CTE_RESUMO_PARA ?? '').split(/[,;\s]+/).filter((x) => x.includes('@'));
+  const pediuResumo = new URL(request.url).searchParams.get('resumo') === '1';
+  if (paraResumo.length && (ehCron || pediuResumo) && process.env.SMTP_USUARIO && process.env.SMTP_SENHA) {
+    const usuario = process.env.SMTP_USUARIO;
+    const senhaResumo = process.env.SMTP_SENHA;
+    const app = process.env.APP_URL || `https://${request.headers.get('host') ?? 'controle-de-transportadoras-munila.vercel.app'}`;
+    const total = r.novos.reduce((s, n) => s + (n.linha.valor_total_servico || 0), 0);
+    const conferir = r.novos.filter((n) => alertasCte(n.linha).length).length;
+    try {
+      await enviarEmailSmtp(
+        { host: process.env.SMTP_HOST || 'mail.munila.com.br', porta: Number(process.env.SMTP_PORTA) || 465, usuario, senha: senhaResumo, de: `MunilaLog CT-e <${usuario}>`, para: paraResumo },
+        `MunilaLog · Resumo CT-e ${new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Fortaleza' })} · ${r.novos.length} novo(s), ${formatMoney(total)}${r.erros.length ? ` · ${r.erros.length} ERRO(S)` : ''}${conferir ? ` · ${conferir} para conferir` : ''}`,
+        emailResumoHtml(r, app),
+      );
+      resumoEnviado = true;
+    } catch (e) { r.erros.push(`Resumo diário não enviado: ${msg(e)}`); }
+  }
+
   return json(r.erros.length ? 207 : 200, {
     ok: !r.erros.length, consultas: r.consultas, novos: r.novos.map((n) => n.linha.numero_documento), jaExistiam: r.jaExistiam,
     vinculadosManuais: r.vinculadosManuais, cancelados: r.cancelados, ignorados: r.ignorados, entregasAtualizadas: r.entregasAtualizadas,
-    nfsNaoEncontradas: r.nfsNaoEncontradas, erros: r.erros, emailEnviado, ultNSU: estado?.ultNSU,
+    nfsNaoEncontradas: r.nfsNaoEncontradas, erros: r.erros, emailEnviado, resumoEnviado, ultNSU: estado?.ultNSU,
   });
 }
